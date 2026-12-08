@@ -112,6 +112,28 @@ class OfficeHour(TimeRange):
         constraints = [models.CheckConstraint(condition=Q(end_time__gt=F("start_time")), name="office_hour_positive_range")]
 
 
+class TimeSlot(models.Model):
+    """PB-14: one 15-minute block of an approved office hour, open for booking.
+
+    Times are wall-clock times on the office hour's date, like OfficeHour.
+    """
+
+    office_hour = models.ForeignKey(OfficeHour, on_delete=models.CASCADE, related_name="slots")
+    start_time = models.TimeField()
+    end_time = models.TimeField()
+    is_open = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ["start_time"]
+        constraints = [
+            models.UniqueConstraint(fields=["office_hour", "start_time"], name="time_slot_unique_start"),
+            models.CheckConstraint(condition=Q(end_time__gt=F("start_time")), name="time_slot_positive_range"),
+        ]
+
+    def __str__(self):
+        return f"{self.office_hour.date} {self.start_time:%H:%M}-{self.end_time:%H:%M}"
+
+
 class Reservation(models.Model):
     class Status(models.TextChoices):
         ACTIVE = "active", "Active"

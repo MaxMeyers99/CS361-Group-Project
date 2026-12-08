@@ -3,12 +3,12 @@ from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 from django.contrib.auth import get_user_model
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.utils import timezone
 
-from .models import Availability, Course, OfficeHour, StaffAssignment
-from .roles import can_fill_staff_role
+from .models import Availability, Course, OfficeHour, StaffAssignment, TimeSlot
+from .roles import can_fill_staff_role, is_instructor
 
 
 @transaction.atomic
@@ -211,3 +211,149 @@ def create_proposal(*, staff, course, day, start_time, end_time, url, now=None):
         hour.full_clean()
         hour.save()
     return hour
+
+
+# ---------------------------------------------------------------------------
+# PB-14: Approve proposed office hours
+# ---------------------------------------------------------------------------
+# An instructor reviews the Pending proposals for the courses they teach.
+# Approving makes the office hours Approved and splits them into open
+# 15-minute time slots; rejecting makes them Rejected with no slots.
+
+APPROVE = "APPROVE"
+REJECT = "REJECT"
+REVIEW_NOTE_MAX_LENGTH = 1000
+SLOT_LENGTH = timedelta(minutes=15)
+
+MSG_BAD_DECISION = "Choose Approve or Reject."
+MSG_NOT_PENDING = "This proposal has already been reviewed. Refresh the page to see its current status."
+MSG_REVIEW_TOO_LATE = "This proposal's start time has passed, so it can no longer be reviewed."
+MSG_NOTE_TOO_LONG = f"Review notes can be at most {REVIEW_NOTE_MAX_LENGTH:,} characters."
+MSG_OWNER_NOT_ASSIGNED = "The proposer can no longer hold office hours for this course, so it cannot be approved."
+MSG_CONFLICT_ON_APPROVAL = "This proposal now conflicts with the proposer's other office hours."
+MSG_NOT_YOUR_COURSE = "You can only review office hours for courses you teach."
+
+
+def validate_decision(decision):
+    if decision not in (APPROVE, REJECT):
+        raise ValidationError(MSG_BAD_DECISION)
+
+
+def validate_review_note(note):
+    """Return the note with surrounding spaces removed ("" for None)."""
+    note = (note or "").strip()
+    if len(note) > REVIEW_NOTE_MAX_LENGTH:
+        raise ValidationError(MSG_NOTE_TOO_LONG)
+    return note
+
+
+def validate_is_pending(hour):
+    if hour.status != OfficeHour.Status.PENDING:
+        raise ValidationError(MSG_NOT_PENDING)
+
+
+def validate_not_started(hour, now):
+    start = datetime.combine(hour.date, hour.start_time, tzinfo=OFFICE_HOURS_TZ)
+    if start <= now:
+        raise ValidationError(MSG_REVIEW_TOO_LATE)
+
+
+def slot_times(day, start_time, end_time):
+    """Split an office hour into 15-minute (start, end) local wall-clock times.
+
+    The steps are taken in UTC so a daylight saving change inside the office
+    hour still gives real 15-minute slots.
+    """
+    start = datetime.combine(day, start_time, tzinfo=OFFICE_HOURS_TZ).astimezone(dt_timezone.utc)
+    end = datetime.combine(day, end_time, tzinfo=OFFICE_HOURS_TZ).astimezone(dt_timezone.utc)
+    if end <= start or (end - start) % SLOT_LENGTH:
+        raise ValueError("Office hours must last a positive multiple of 15 minutes.")
+    slots = []
+    while start < end:
+        local_start = start.astimezone(OFFICE_HOURS_TZ).time()
+        local_end = (start + SLOT_LENGTH).astimezone(OFFICE_HOURS_TZ).time()
+        slots.append((local_start, local_end))
+        start += SLOT_LENGTH
+    return slots
+
+
+def taught_courses(instructor):
+    """Courses the account teaches: an active instructor assigned to the course as its Instructor."""
+    if not is_instructor(instructor):
+        return Course.objects.none()
+    return Course.objects.filter(
+        staff_assignments__user=instructor, staff_assignments__role=StaffAssignment.Role.INSTRUCTOR,
+    ).distinct().order_by("course_number")
+
+
+def review_queue(instructor, course=None):
+    """Pending proposals in the instructor's courses, soonest first."""
+    hours = OfficeHour.objects.filter(
+        status=OfficeHour.Status.PENDING, assignment__course__in=taught_courses(instructor),
+    ).select_related("assignment__course", "assignment__user")
+    if course is not None:
+        hours = hours.filter(assignment__course=course)
+    return hours.order_by("date", "start_time")
+
+
+def get_reviewable_proposal(instructor, proposal_id):
+    """The office hour with this id, if it is in a course the instructor teaches.
+
+    A missing proposal is refused the same way, so the page does not reveal
+    whether a proposal in someone else's course exists.
+    """
+    hour = OfficeHour.objects.filter(pk=proposal_id, assignment__course__in=taught_courses(instructor)).first()
+    if hour is None:
+        raise PermissionDenied(MSG_NOT_YOUR_COURSE)
+    return hour
+
+
+def review_proposal(*, instructor, proposal_id, decision, note, now=None):
+    """Approve or reject one Pending proposal, all in one transaction.
+
+    Locks the proposer's account row first (the same row PB-10 locks while
+    proposing), then the proposal, so a new proposal and an approval for the
+    same person cannot overlap.
+    """
+    now = now or timezone.now()
+    validate_decision(decision)
+    note = validate_review_note(note)
+    with transaction.atomic():
+        hour = get_reviewable_proposal(instructor, proposal_id)
+        get_user_model().objects.select_for_update().get(pk=hour.assignment.user_id)
+        hour = OfficeHour.objects.select_for_update().select_related("assignment__user", "assignment__course").get(pk=hour.pk)
+        validate_is_pending(hour)
+        validate_not_started(hour, now)
+        if decision == APPROVE:
+            return approve_proposal(hour, reviewer=instructor, note=note, now=now)
+        return reject_proposal(hour, reviewer=instructor, note=note, now=now)
+
+
+def approve_proposal(hour, *, reviewer, note, now):
+    """Recheck what may have changed since the proposal was made, then approve it and create its slots."""
+    assignment = hour.assignment
+    if not can_fill_staff_role(assignment.user, assignment.role):
+        raise ValidationError(MSG_OWNER_NOT_ASSIGNED)
+    if find_conflicts(assignment.user, hour.date, hour.start_time, hour.end_time, exclude=hour):
+        raise ValidationError(MSG_CONFLICT_ON_APPROVAL)
+    hour.status = OfficeHour.Status.APPROVED
+    hour.reviewer, hour.reviewed_at, hour.review_note = reviewer, now, note
+    hour.save(update_fields=["status", "reviewer", "reviewed_at", "review_note"])
+    create_slots(hour)
+    return hour
+
+
+def reject_proposal(hour, *, reviewer, note, now):
+    """Reject the proposal. No rechecks: a rejected proposal never blocks time."""
+    hour.status = OfficeHour.Status.REJECTED
+    hour.reviewer, hour.reviewed_at, hour.review_note = reviewer, now, note
+    hour.save(update_fields=["status", "reviewer", "reviewed_at", "review_note"])
+    return hour
+
+
+def create_slots(hour):
+    """Create one open TimeSlot per 15-minute block of the office hour."""
+    return TimeSlot.objects.bulk_create([
+        TimeSlot(office_hour=hour, start_time=start, end_time=end, is_open=True)
+        for start, end in slot_times(hour.date, hour.start_time, hour.end_time)
+    ])

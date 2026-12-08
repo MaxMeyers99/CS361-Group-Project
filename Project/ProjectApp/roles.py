@@ -23,3 +23,8 @@ def can_fill_staff_role(user, assignment_role):
 def is_office_hours_staff(user):
     """PB-10: active instructors (lecturer accounts) and TAs may propose office hours."""
     return user.is_authenticated and user.is_active and user.role in (User.Role.LECTURER, User.Role.TA)
+
+
+def is_instructor(user):
+    """PB-14: only active instructors (lecturer accounts) review office hours."""
+    return user.is_authenticated and user.is_active and user.role == User.Role.LECTURER

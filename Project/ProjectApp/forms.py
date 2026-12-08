@@ -99,3 +99,28 @@ class OfficeHourProposalForm(forms.Form):
         }
         for message in error.messages:
             self.add_error(field_for.get(message), message)
+
+
+class ReviewFilterForm(forms.Form):
+    """PB-14 P13: optional course filter, limited to the instructor's own courses."""
+
+    course = CourseChoiceField(queryset=None, required=False, empty_label="All my courses", label="Course")
+
+    def __init__(self, data=None, *, instructor):
+        super().__init__(data)
+        self.courses = services.taught_courses(instructor)
+        self.fields["course"].queryset = self.courses
+
+    def selected_course(self):
+        """The chosen course, or None for all courses (or an invalid choice)."""
+        if not self.is_valid():
+            return None
+        return self.cleaned_data["course"]
+
+
+class ReviewDecisionForm(forms.Form):
+    """PB-14 P13: one Approve or Reject button press. The rules live in services.review_proposal."""
+
+    proposal_id = forms.IntegerField(widget=forms.HiddenInput)
+    decision = forms.CharField(required=False)
+    review_note = forms.CharField(required=False, widget=forms.Textarea(attrs={"rows": 2}), label="Note (optional)")

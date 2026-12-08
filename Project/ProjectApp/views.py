@@ -2,17 +2,18 @@ import logging
 
 from django.contrib import messages
 from django.contrib.auth.mixins import LoginRequiredMixin, UserPassesTestMixin
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import DatabaseError, IntegrityError
 from django.db.models import Q
 from django.shortcuts import get_object_or_404, redirect, render
 from django.urls import reverse_lazy
+from django.utils.dateformat import format as format_date
 from django.views import View
 
 from . import services
-from .forms import AvailabilityFormSet, CourseForm, OfficeHourProposalForm
+from .forms import AvailabilityFormSet, CourseForm, OfficeHourProposalForm, ReviewDecisionForm, ReviewFilterForm
 from .models import Course, OfficeHour, StaffAssignment
-from .roles import is_administrator, is_office_hours_staff
+from .roles import is_administrator, is_instructor, is_office_hours_staff
 
 
 logger = logging.getLogger(__name__)
@@ -184,3 +185,62 @@ class OfficeHourProposalView(OfficeHoursStaffRequiredMixin, View):
         return render(request, "office_hours/propose.html", {
             "form": form, "timezone_label": services.OFFICE_HOURS_TZ_LABEL,
         })
+
+
+# ---------------------------------------------------------------------------
+# PB-14: Approve proposed office hours (P13 Review office hours)
+# ---------------------------------------------------------------------------
+
+class InstructorRequiredMixin(OfficeHoursStaffRequiredMixin):
+    permission_denied_message = "Only instructors can review office hours."
+
+    def test_func(self):
+        return is_instructor(self.request.user)
+
+
+class OfficeHourReviewView(InstructorRequiredMixin, View):
+    def get(self, request):
+        return self.render_page(request, ReviewFilterForm(request.GET or None, instructor=request.user))
+
+    def post(self, request):
+        filter_form = ReviewFilterForm(request.GET or None, instructor=request.user)
+        form = ReviewDecisionForm(request.POST)
+        if not form.is_valid():
+            return self.render_page(request, filter_form, errors=["Choose a proposal to review."])
+        data = form.cleaned_data
+        try:
+            hour = services.review_proposal(
+                instructor=request.user, proposal_id=data["proposal_id"],
+                decision=data["decision"], note=data["review_note"],
+            )
+        except PermissionDenied as error:
+            return render(request, "403.html", {"permission_message": str(error)}, status=403)
+        except ValidationError as error:
+            return self.render_page(request, filter_form, errors=error.messages, failed=form)
+        except DatabaseError:
+            logger.exception("Office hour review failed")
+            return self.render_page(request, filter_form, errors=["The review could not be saved. Please try again."], failed=form)
+        messages.success(request, self.success_message(hour))
+        return redirect(request.get_full_path())  # same page and course filter (N16)
+
+    def render_page(self, request, filter_form, errors=None, failed=None):
+        return render(request, "office_hours/review.html", {
+            "filter_form": filter_form,
+            "proposals": services.review_queue(request.user, filter_form.selected_course()),
+            "errors": errors or [],
+            "failed_id": failed.cleaned_data["proposal_id"] if failed else None,
+            "failed_note": failed.cleaned_data["review_note"] if failed else "",
+            "timezone_label": services.OFFICE_HOURS_TZ_LABEL,
+        })
+
+    @staticmethod
+    def success_message(hour):
+        when = (
+            f"{format_date(hour.date, 'D, M j')}, "
+            f"{format_date(hour.start_time, 'g:i A')}–{format_date(hour.end_time, 'g:i A')}"
+        )
+        course = hour.assignment.course.course_number
+        if hour.status == OfficeHour.Status.APPROVED:
+            count = hour.slots.count()
+            return f"Approved {course} office hours on {when}: {count} time slot{'s' if count != 1 else ''} created."
+        return f"Rejected {course} office hours on {when}."
